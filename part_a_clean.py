@@ -1,6 +1,10 @@
 import os
 import pandas as pd
 from schema_check import SCHEMA, validate_record
+import json
+from mock_api import MockTicketAPI
+from part_a_ingest import fetch_all
+
 MISSING_TOKENS = {"", "NA", "null", "None"}
 
 def is_missing_str(series: pd.Series) -> pd.Series:
@@ -61,6 +65,10 @@ SUBSCRIBER_OUT_COLS = [
     "signup_date", "cancellation_reason", "retention_offer_declined", "churned",
     "tenure_months_imputed", "monthly_charges_inr_imputed", "support_calls_30d_imputed",
     "billing_mismatch", "signup_date_invalid",
+]
+
+TICKET_OUT_COLS = [
+    "ticket_id", "subscriber_id", "created_at", "category", "channel", "priority", "city", "agent_id", "resolution_hours", "text", 
 ]
 
 def sha256_file(path: str) -> str:
@@ -166,6 +174,68 @@ def build_validation_report(raw_df: pd.DataFrame, clean_df: pd.DataFrame) -> pd.
             rows.append({"stage": stage, "field": field, "rule": rule, "violations": cnt})
         rows.append({"stage": stage, "field": "ALL", "rule": "rows_with_any_violation", "violations": rows_with_any})
     return pd.DataFrame(rows, columns=["stage", "field", "rule", "violations"])
+
+def clean_tickets(clean_subscriber_ids: set[str]):
+    rows, _ = fetch_all(MockTicketAPI(), per_page= 50, sleep=lambda s: None)
+    df = pd.DataFrame(rows)
+    df = df.drop_duplicates(subset=["ticket_id"], keep="first").copy()
+    orphan_mask = ~df["subscriber_id"].isin(clean_subscriber_ids)
+    rejected = [
+        {"entity": "ticket", "record_id": tid, "reason": "orphan_subscriber"}
+        for tid in df.loc[orphan_mask, "ticket_id"]
+    ]
+    df = df.loc[~orphan_mask].copy()
+    df["created_at"] = pd.to_datetime(df["created_at"]).dt.strftime("%Y-%m-%dT%H:%M:%S")
+    df = df.sort_values("ticket_id").reset_index(drop=True)
+    df = df[TICKET_OUT_COLS]
+    return df, rejected
+
+def clean_monthly_usage(usage_df: pd.DataFrame, clean_subscriber_ids: set[str]):
+    df = usage_df.copy()
+    orphan_mask = ~df["subscriber_id"].isin(clean_subscriber_ids)
+    rejected = [
+        {
+            "entity": "monthly_usage",
+            "record_id": f"{row.subscriber_id}|{row.month}",
+            "reason":"orphan_subscriber",
+        }
+        for row in df.loc[orphan_mask, ["subscriber_id", "month"]].itertuples(index=False)
+    ]
+    df = df.loc[~orphan_mask].reset_index(drop=True)
+    return df, rejected
+def run_imputation_experiment(clean_df: pd.DataFrame, mask_frac: float = 0.2, seed: int = 42) -> pd.DataFrame:
+    df = clean_df.loc[~clean_df["monthly_charges_inr_imputed"], ["plan_id", "monthly_charges_inr"]].copy()
+    df["monthly_charges_inr"] = pd.to_numeric(df["monthly_charges_inr"])
+
+    rng = np.random.default_rng(seed)
+    mask_idx = rng.choice(df.index, size=int(len(df) * mask_frac), replace=False)
+
+    y_true = df.loc[mask_idx, "monthly_charges_inr"]
+    masked = df.copy()
+    masked.loc[mask_idx, "monthly_charges_inr"] = np.nan
+
+    global_mean = masked["monthly_charges_inr"].mean()
+    global_median = masked["monthly_charges_inr"].median()
+    plan_medians = masked.groupby("plan_id")["monthly_charges_inr"].transform("median").fillna(global_median)
+
+    strategies = {
+        "global_mean": masked.loc[mask_idx, "monthly_charges_inr"].fillna(global_mean),
+        "global_median": masked.loc[mask_idx, "monthly_charges_inr"].fillna(global_median),
+        "plan_group_median": plan_medians.loc[mask_idx],
+    }
+
+    rows = []
+    for name, y_pred in strategies.items():
+        err = y_true - y_pred
+        rows.append(
+            {
+                "strategy": name,
+                "n_masked": int(len(mask_idx)),
+                "mae": round(float(np.abs(err).mean()), 4),
+                "rmse": round(float(np.sqrt((err ** 2).mean())), 4),
+            }
+        )
+    return pd.DataFrame(rows, columns=["strategy", "n_masked", "mae", "rmse"])
 def main():
     os.makedirs("data/clean", exist_ok=True)
     os.makedirs("outputs", exist_ok=True)
@@ -196,6 +266,38 @@ def main():
     print("Clean stats:", clean_stats)
     print("Churned:", clean_df_2["churned"].sum(), "Autopay Yes:", (clean_df_2["autopay"] == "Yes").sum())
     print("SHA-256 match:", sha256_run1 == sha256_run2)
+    usage_raw = pd.read_csv("data/monthly_usage.csv", dtype=str, keep_default_na=False)
+    clean_sids = set(clean_df_2["subscriber_id"])
+
+    clean_tickets_df, rejected_tickets = clean_tickets(clean_sids)
+    clean_tickets_df.to_csv("data/clean/tickets.csv", index=False)
+
+    clean_usage_df, rejected_usage = clean_monthly_usage(usage_raw, clean_sids)
+    clean_usage_df.to_csv("data/clean/monthly_usage.csv", index=False)
+
+    all_rejected = rejected_subs + rejected_tickets + rejected_usage
+    pd.DataFrame(all_rejected, columns=["entity", "record_id", "reason"]).to_csv(
+        "outputs/rejected_rows.csv", index=False
+    )
+
+    clean_log = {
+        **clean_stats,
+        "tickets_out": int(len(clean_tickets_df)),
+        "usage_rows_out": int(len(clean_usage_df)),
+        "rejected_tickets": int(len(rejected_tickets)),
+        "rejected_usage_rows": int(len(rejected_usage)),
+        "sha256_run1": sha256_run1,
+        "sha256_run2": sha256_run2,
+    }
+    with open("outputs/clean_log.json", "w", encoding="utf-8") as f:
+        json.dump(clean_log, f, indent=2)
+
+    print("Tickets out:", clean_log["tickets_out"], "Open:", int(clean_tickets_df["resolution_hours"].isna().sum()))
+    print("Usage out:", clean_log["usage_rows_out"], "Rejected total:", len(all_rejected))
+    imp_df = run_imputation_experiment(clean_df_2)
+    imp_df.to_csv("outputs/imputation_experiment.csv", index=False)
+    print("\nImputation experiment:")
+    print(imp_df.to_string(index=False))
 
 if __name__ == "__main__":
     main()

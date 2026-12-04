@@ -1,4 +1,4 @@
-strategy,mae_inr
-global_mean,194.38
-global_median,187.15
-plan_median,50.25
+strategy,n_masked,mae,rmse
+global_mean,464,211.9022,268.9527
+global_median,464,203.2974,273.5963
+plan_group_median,464,48.8147,59.1335

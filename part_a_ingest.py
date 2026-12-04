@@ -23,7 +23,7 @@ def fetch_all(api, per_page=50, sleep=time.sleep, headers=None):
 
     page = 1
     while True:
-        consective_failures = 0
+        consecutive_failures = 0
         while True:
             stats["api_calls"] += 1
             try:
@@ -45,7 +45,7 @@ def fetch_all(api, per_page=50, sleep=time.sleep, headers=None):
                 if consecutive_failures >= 5:
                     raise RuntimeError(f"Too many consecutive 429 rate limit responses on page {page}")
                 retry_after = resp.headers.get("Retry-After")
-                wait = int(retry_after) if retry_after and retry_after.isdigit() else 2 ** (consective_failures - 1)
+                wait = int(retry_after) if retry_after and retry_after.isdigit() else 2 ** (consecutive_failures - 1)
                 sleep(wait)
                 stats["simulated_wait_seconds"] += wait
                 continue
@@ -58,18 +58,18 @@ def fetch_all(api, per_page=50, sleep=time.sleep, headers=None):
         raw_rows.extend(batch)
         stats["raw_rows_fetched"] += len(batch)
         page += 1
-        seen = set()
-        unique_rows = []
-        for row in raw_rows:
-            ticket_id = row.get("ticket_id")
-            if ticket_id not in seen:
-                seen.add(ticket_id)
-                unique_rows.append(row)
+    seen = set()
+    unique_rows = []
+    for row in raw_rows:
+        ticket_id = row.get("ticket_id")
+        if ticket_id not in seen:
+            seen.add(ticket_id)
+            unique_rows.append(row)
 
-        stats["raw_rows_fetched"] = len(raw_rows)
-        stats["unique_tickets"] = len(unique_rows)
-        stats["duplicates_removed"] = len(raw_rows) - len(unique_rows)
-        return unique_rows, stats
+    stats["raw_rows_fetched"] = len(raw_rows)
+    stats["unique_tickets"] = len(unique_rows)
+    stats["duplicates_removed"] = len(raw_rows) - len(unique_rows)
+    return unique_rows, stats
 
     def main():
         os.makedirs("outputs", exist_ok =True)
